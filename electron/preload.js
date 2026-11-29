@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld("mylab", {
     clearRaw: () => ipcRenderer.invoke("analyzers:clearRaw"),
     open: (path, options) => ipcRenderer.invoke("analyzers:open", path, options),
     close: () => ipcRenderer.invoke("analyzers:close"),
+    startUsb: (options) => ipcRenderer.invoke("analyzers:startUsb", options),
     startLan: (port) => ipcRenderer.invoke("analyzers:startLan", port),
     stopLan: () => ipcRenderer.invoke("analyzers:stopLan"),
     probeHost: (host, ports) => ipcRenderer.invoke("analyzers:probeHost", host, ports),

@@ -45,6 +45,8 @@ declare global {
         getStatus: () => Promise<{
           openPath: string | null;
           listening: boolean;
+          receiving?: boolean;
+          lastRxAt?: number | null;
           defaultBaud: number;
           rawPreview: string;
           available?: boolean;
@@ -74,6 +76,14 @@ declare global {
           error?: string;
         }>;
         close: () => Promise<{ ok: boolean }>;
+        startUsb: (options?: { force?: boolean }) => Promise<{
+          ok?: boolean;
+          path?: string;
+          baudRate?: number;
+          already?: boolean;
+          receiving?: boolean;
+          error?: string;
+        }>;
         startLan: (
           port?: number
         ) => Promise<{

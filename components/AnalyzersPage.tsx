@@ -9,6 +9,7 @@ import {
   CircularProgress,
   Divider,
   MenuItem,
+  Paper,
   Stack,
   TextField,
   Typography,
@@ -17,31 +18,11 @@ import {
   CableOutlined,
   PlayArrowOutlined,
   StopOutlined,
-  InboxOutlined,
   ClearOutlined,
 } from "@mui/icons-material";
 import Sidebar from "@/components/Sidebar";
 import { apiRequest } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { reportDisplayNumber } from "@/lib/reportNumber";
-
-type InboxRow = {
-  id: number;
-  machine_path: string | null;
-  sample_id: string | null;
-  patient_name: string | null;
-  status: string;
-  received_at: string;
-  parsed_json: string;
-};
-
-type PendingReport = {
-  id: number;
-  daily_number?: number | null;
-  patient_name: string;
-  date: string;
-  status: string;
-};
 
 type AnalyzerProfileInfo = {
   id: string;
@@ -67,11 +48,14 @@ export default function AnalyzersPage({
   const [rawText, setRawText] = useState("");
   const [busy, setBusy] = useState(false);
   const [alert, setAlert] = useState<{ type: "success" | "error" | "info"; msg: string } | null>(null);
-  const [inbox, setInbox] = useState<InboxRow[]>([]);
-  const [pending, setPending] = useState<PendingReport[]>([]);
-  const [applyReportId, setApplyReportId] = useState<Record<number, string>>({});
   const [parsedPreview, setParsedPreview] = useState<any>(null);
   const [lanListening, setLanListening] = useState(false);
+  const [cbcBusy, setCbcBusy] = useState(false);
+  const [urineConnected, setUrineConnected] = useState(false);
+  const [urinePortOpen, setUrinePortOpen] = useState(false);
+  const [urinePath, setUrinePath] = useState<string | null>(null);
+  const [urineError, setUrineError] = useState<string | null>(null);
+  const [urineBusy, setUrineBusy] = useState(false);
   const [lanPort, setLanPort] = useState(5100);
   const [machineIp, setMachineIp] = useState("192.168.10.2");
   const [lanAddresses, setLanAddresses] = useState<{ name: string; address: string }[]>([]);
@@ -100,47 +84,61 @@ export default function AnalyzersPage({
     }
   }, [logLines]);
 
-  const refreshInbox = useCallback(async () => {
+  const loadProfiles = useCallback(async () => {
     try {
-      const [inboxRes, pendRes, profRes] = await Promise.all([
-        apiRequest("/api/analyzers/inbox?status=new"),
-        apiRequest("/api/analyzers/pending-reports"),
-        apiRequest("/api/analyzers/profiles"),
-      ]);
-      if (inboxRes.ok) setInbox(await inboxRes.json());
-      if (pendRes.ok) setPending(await pendRes.json());
-      if (profRes.ok) {
-        const list = (await profRes.json()) as AnalyzerProfileInfo[];
-        setProfiles(list);
-        const cellenium = list.find((p) => p.id === "cellenium-21");
-        if (cellenium) setProfileId(cellenium.id);
-      }
+      const profRes = await apiRequest("/api/analyzers/profiles");
+      if (!profRes.ok) return;
+      const list = (await profRes.json()) as AnalyzerProfileInfo[];
+      setProfiles(list);
+      const cellenium = list.find((p) => p.id === "cellenium-21");
+      if (cellenium) setProfileId(cellenium.id);
     } catch {
       /* ignore */
     }
   }, []);
 
-  const refreshLanStatus = useCallback(async () => {
+  const applyLinkStatus = useCallback((st: {
+    listening?: boolean;
+    receiving?: boolean;
+    openPath?: string | null;
+    lan?: {
+      listening?: boolean;
+      port?: number;
+      defaultPort?: number;
+      clients?: number;
+      addresses?: { name: string; address: string }[];
+    };
+  } | null | undefined) => {
+    if (st?.lan) {
+      setLanListening(!!st.lan.listening);
+      setLanPort(st.lan.port || st.lan.defaultPort || 5100);
+      setLanAddresses(st.lan.addresses || []);
+      setLanClients(st.lan.clients || 0);
+    }
+    setUrineConnected(!!st?.receiving);
+    setUrinePortOpen(!!st?.listening);
+    setUrinePath(st?.openPath || null);
+    if (st?.receiving) setUrineError(null);
+  }, []);
+
+  const refreshLanStatus = useCallback(async (silent = false) => {
     if (!window.mylab?.analyzers) return;
     try {
       const st = await window.mylab.analyzers.getStatus();
-      if (st?.lan) {
-        setLanListening(!!st.lan.listening);
-        setLanPort(st.lan.port || st.lan.defaultPort || 5100);
-        setLanAddresses(st.lan.addresses || []);
-        setLanClients(st.lan.clients || 0);
+      applyLinkStatus(st);
+      if (!silent && st?.lan) {
         appendLog(
-          `Status · LAN ${st.lan.listening ? "LISTENING" : "stopped"} port=${st.lan.port} clients=${st.lan.clients || 0} ips=${(st.lan.addresses || []).map((a) => a.address).join(",") || "none"}`
+          `Status · CBC ${st.lan.listening ? "connected" : "not connected"} port=${st.lan.port} · urine ${st.listening ? "connected" : "not connected"}${st.openPath ? " " + st.openPath : ""}`
         );
       }
     } catch (e: any) {
-      appendLog(`Status error: ${e?.message || e}`);
+      if (!silent) appendLog(`Status error: ${e?.message || e}`);
     }
-  }, [appendLog]);
+  }, [appendLog, applyLinkStatus]);
 
   useEffect(() => {
-    refreshInbox();
-  }, [refreshInbox]);
+    loadProfiles();
+  }, [loadProfiles]);
 
   const saveRawToInbox = useCallback(
     async (raw: string, machinePath: string | null) => {
@@ -199,13 +197,12 @@ export default function AnalyzersPage({
           });
           appendLog(`Saved inbox #${saved.id}`);
         }
-        await refreshInbox();
       } catch (e: any) {
         appendLog(`Save error: ${e?.message || e}`);
         setAlert({ type: "error", msg: e?.message || "Save failed" });
       }
     },
-    [appendLog, refreshInbox]
+    [appendLog]
   );
 
   useEffect(() => {
@@ -242,10 +239,12 @@ export default function AnalyzersPage({
       rawAcc.current = payload.raw;
       setRawText(payload.raw);
       setLastRemote(payload.path);
-      // Bridge saves async — brief delay then refresh inbox list.
-      window.setTimeout(() => {
-        void refreshInbox();
-      }, 400);
+      if (/^COM\d+/i.test(String(payload.path || ""))) {
+        setUrineConnected(true);
+        setUrinePath(payload.path);
+        setUrinePortOpen(true);
+        setUrineError(null);
+      }
     });
 
     const offLan = window.mylab.analyzers.onLan?.((p) => {
@@ -262,23 +261,136 @@ export default function AnalyzersPage({
       appendLog(`CLIENT ${p.event}: ${p.remote} (clients=${p.clients})`);
       if (p.event === "connect") {
         setLastRemote(p.remote);
-        setAlert({ type: "info", msg: `Analyzer connected: ${p.remote}` });
+        setAlert({ type: "info", msg: `CBC analyser connected: ${p.remote}` });
+      }
+    });
+
+    const offOpened = window.mylab.analyzers.onOpened?.((p) => {
+      setUrinePortOpen(true);
+      setUrinePath(p.path);
+      setUrineConnected(false);
+      setUrineError(null);
+      appendLog(`Urine port open on ${p.path}, waiting for data`);
+    });
+
+    const offClosed = window.mylab.analyzers.onClosed?.((p) => {
+      const path = String(p.path || "");
+      if (/^COM\d+/i.test(path)) {
+        setUrineConnected(false);
+        setUrinePortOpen(false);
+        setUrinePath(null);
+        appendLog(`Urine analyser disconnected (${path})`);
       }
     });
 
     const offError = window.mylab.analyzers.onError((p) => {
       appendLog(`ERROR ${p.path}: ${p.error}`);
-      setAlert({ type: "error", msg: p.error || "LAN error" });
+      if (/^COM\d+/i.test(String(p.path || ""))) {
+        setUrineConnected(false);
+        setUrinePortOpen(false);
+        setUrineError(p.error || "Urine analyser disconnected");
+      }
+      setAlert({ type: "error", msg: p.error || "Analyser error" });
     });
 
+    const poll = window.setInterval(() => {
+      void refreshLanStatus(true);
+    }, 3000);
+
     return () => {
+      window.clearInterval(poll);
       offRaw?.();
       offMessage?.();
       offLan?.();
       offLanClient?.();
+      offOpened?.();
+      offClosed?.();
       offError();
     };
   }, [isDesktop, refreshLanStatus, appendLog, saveRawToInbox]);
+
+  async function reconnectCbc() {
+    if (!window.mylab?.analyzers?.startLan) {
+      setAlert({ type: "info", msg: "Reconnect the analysers from the MyLab desktop app." });
+      return;
+    }
+    setCbcBusy(true);
+    setAlert(null);
+    appendLog(`Reconnecting CBC analyser on port ${lanPort}…`);
+    try {
+      const res = await window.mylab.analyzers.startLan(lanPort);
+      if (res?.ok === false) {
+        setLanListening(false);
+        appendLog(`CBC reconnect failed: ${res.error}`);
+        setAlert({ type: "error", msg: res.error || "CBC analyser did not connect" });
+      } else {
+        setLanListening(true);
+        setLanPort(res.port || lanPort);
+        setLanAddresses(res.addresses || []);
+        appendLog(`CBC analyser connected on port ${res.port || lanPort}`);
+        setAlert({ type: "success", msg: "CBC analyser connected" });
+      }
+    } catch (e: any) {
+      setLanListening(false);
+      appendLog(`CBC reconnect error: ${e?.message || e}`);
+      setAlert({ type: "error", msg: e?.message || "CBC analyser did not connect" });
+    } finally {
+      setCbcBusy(false);
+    }
+  }
+
+  async function reconnectUrine() {
+    if (!window.mylab?.analyzers?.startUsb) {
+      setAlert({ type: "info", msg: "Reconnect the analysers from the MyLab desktop app." });
+      return;
+    }
+    setUrineBusy(true);
+    setUrineError(null);
+    setAlert(null);
+    appendLog("Clearing the urine port and reconnecting…");
+    setAlert({ type: "info", msg: "Clearing the urine port…" });
+    try {
+      const res = await window.mylab.analyzers.startUsb({ force: true });
+      const st = await window.mylab.analyzers.getStatus();
+      applyLinkStatus(st);
+      const open = !!(st?.listening || (res?.ok && (res.path || res.already)));
+      if (!open) {
+        const msg = res?.error || "Urine analyser did not connect";
+        setUrineConnected(false);
+        setUrinePortOpen(false);
+        setUrineError(msg);
+        appendLog(`Urine reconnect failed: ${msg}`);
+        setAlert({ type: "error", msg });
+      } else if (res?.receiving || st?.receiving) {
+        setUrineConnected(true);
+        setUrineError(null);
+        const where = st?.openPath || res?.path;
+        appendLog(`Urine analyser sending${where ? ` on ${where}` : ""}`);
+        setAlert({
+          type: "success",
+          msg: where ? `Urine analyser connected on ${where}` : "Urine analyser connected",
+        });
+      } else {
+        const where = st?.openPath || res?.path;
+        setUrineConnected(false);
+        setUrinePortOpen(true);
+        setUrineError(null);
+        appendLog(`Urine port reopened${where ? ` on ${where}` : ""}, waiting for data`);
+        setAlert({
+          type: "info",
+          msg: "Port reopened. The urine card turns Connected when the machine sends data.",
+        });
+      }
+    } catch (e: any) {
+      setUrineConnected(false);
+      const msg = e?.message || "Urine analyser did not connect";
+      setUrineError(msg);
+      appendLog(`Urine reconnect error: ${msg}`);
+      setAlert({ type: "error", msg });
+    } finally {
+      setUrineBusy(false);
+    }
+  }
 
   async function startLanListen() {
     if (!window.mylab?.analyzers?.startLan) return;
@@ -408,77 +520,6 @@ export default function AnalyzersPage({
     setBusy(false);
   }
 
-  async function applyInbox(id: number) {
-    const report_id = applyReportId[id] ? Number(applyReportId[id]) : undefined;
-    setBusy(true);
-    try {
-      appendLog(`Applying inbox #${id} → report ${report_id || "(sample id)"}`);
-      const res = await apiRequest(`/api/analyzers/inbox/${id}/apply`, {
-        method: "POST",
-        body: JSON.stringify({ report_id }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        appendLog(`Apply FAILED: ${data.error}`);
-        setAlert({ type: "error", msg: data.error || "Apply failed" });
-      } else {
-        const shown = data.daily_number || data.report_id;
-        appendLog(`Applied ${data.applied} values to report #${shown}`);
-        setAlert({
-          type: "success",
-          msg: `Applied ${data.applied} values to report #${shown}`,
-        });
-        await refreshInbox();
-      }
-    } catch (e: any) {
-      appendLog(`Apply error: ${e?.message || e}`);
-      setAlert({ type: "error", msg: e?.message || "Apply failed" });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function createCbcFromInbox(id: number, patientName?: string | null) {
-    setBusy(true);
-    try {
-      appendLog(`Creating CBC report from inbox #${id}…`);
-      const res = await apiRequest(`/api/analyzers/inbox/${id}/create-report`, {
-        method: "POST",
-        body: JSON.stringify({
-          patient_name: patientName || undefined,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        appendLog(`Create CBC FAILED: ${data.error}`);
-        setAlert({ type: "error", msg: data.error || "Create report failed" });
-      } else {
-        const shown = data.daily_number || data.report_id;
-        appendLog(
-          `Created report #${shown} for ${data.patient_name} · applied ${data.applied}/${data.mapped_count} CBC values`
-        );
-        setAlert({
-          type: "success",
-          msg: `CBC report #${shown} created with ${data.applied} values filled`,
-        });
-        await refreshInbox();
-        const base = role === "compounder" ? "/compounder/reports" : "/doctor/reports";
-        window.location.href = `${base}/${data.report_id}`;
-      }
-    } catch (e: any) {
-      appendLog(`Create CBC error: ${e?.message || e}`);
-      setAlert({ type: "error", msg: e?.message || "Create report failed" });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function ignoreInbox(id: number) {
-    await apiRequest(`/api/analyzers/inbox/${id}/ignore`, { method: "POST" });
-    appendLog(`Ignored inbox #${id}`);
-    await refreshInbox();
-  }
-
   return (
     <Box sx={{ display: "flex", minHeight: "100vh", bgcolor: "background.default" }}>
       <Sidebar role={role} />
@@ -488,10 +529,9 @@ export default function AnalyzersPage({
           <Typography variant="h5" fontWeight={700}>
             {t("nav.analyzers")}
           </Typography>
-          <Chip size="small" label="LAN only" color="primary" variant="outlined" />
         </Stack>
         <Typography color="text.secondary" sx={{ mb: 2 }}>
-          Cellenium Net/LAN mode: MyLab listens on TCP, machine sends HL7 results to this PC.
+          CBC comes in over the network. The urine analyser comes in over USB.
         </Typography>
 
         {alert && (
@@ -500,8 +540,41 @@ export default function AnalyzersPage({
           </Alert>
         )}
 
+        <Stack direction={{ xs: "column", md: "row" }} spacing={2} sx={{ mb: 3 }}>
+          <AnalyzerLinkCard
+            title="CBC analyser"
+            connected={isDesktop && lanListening}
+            busy={cbcBusy}
+            detail={
+              !isDesktop
+                ? "Open the MyLab desktop app to see the live link"
+                : lanListening
+                  ? `Port ${lanPort}${lanClients > 0 ? " · machine is sending" : " · waiting for the machine"}`
+                  : "The blood counter is not linked to this PC"
+            }
+            onReconnect={reconnectCbc}
+          />
+          <AnalyzerLinkCard
+            title="Urine analyser"
+            connected={isDesktop && urineConnected}
+            busy={urineBusy}
+            detail={
+              !isDesktop
+                ? "Open the MyLab desktop app to see the live link"
+                : urineConnected
+                  ? urinePath
+                    ? `USB ${urinePath} · data arriving`
+                    : "Data is arriving"
+                  : urinePortOpen
+                    ? `${urinePath ? `USB ${urinePath}` : "USB"} is open, but no data is arriving`
+                    : urineError || "The urine analyser is not linked to this PC"
+            }
+            onReconnect={reconnectUrine}
+          />
+        </Stack>
+
         {!isDesktop ? (
-          <Alert severity="info">LAN analyzer receive runs in the MyLab desktop app.</Alert>
+          <Alert severity="info">Live analyser status runs in the MyLab desktop app.</Alert>
         ) : (
           <Stack spacing={3}>
             <Box>
@@ -715,133 +788,6 @@ export default function AnalyzersPage({
                 </Box>
               )}
             </Box>
-
-            <Divider />
-
-            <Box>
-              <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1.5 }}>
-                <InboxOutlined color="primary" />
-                <Typography variant="h6" fontWeight={700}>
-                  Inbox
-                </Typography>
-                <Button size="small" onClick={refreshInbox}>
-                  Refresh
-                </Button>
-              </Stack>
-              <Alert severity="info" sx={{ mb: 1.5 }}>
-                Machine results auto-create a <strong>CBC report</strong> (patient name + values)
-                and show under Reports for edit/print. Inbox only keeps items that failed
-                auto-create.
-              </Alert>
-              {inbox.length === 0 ? (
-                <Typography color="text.secondary">
-                  No pending inbox items — new transmits create reports automatically.
-                </Typography>
-              ) : (
-                <Stack spacing={1.5}>
-                  {inbox.map((row) => {
-                    let mapped: any[] = [];
-                    let format = "";
-                    try {
-                      const j = JSON.parse(row.parsed_json);
-                      mapped = j?.mapped || [];
-                      format = j?.format || "";
-                    } catch {
-                      /* ignore */
-                    }
-                    return (
-                      <Box
-                        key={row.id}
-                        sx={{ border: "1px solid", borderColor: "divider", p: 2 }}
-                      >
-                        <Typography fontWeight={600}>
-                          #{row.id}
-                          {row.sample_id ? ` · sample ${row.sample_id}` : ""}
-                          {row.patient_name ? ` · ${row.patient_name}` : ""}
-                          {format ? ` · ${format}` : ""}
-                        </Typography>
-                        <Typography variant="caption" color="text.secondary">
-                          {new Date(row.received_at).toLocaleString()}
-                          {row.machine_path ? ` · ${row.machine_path}` : ""}
-                          {` · ${mapped.length} results`}
-                        </Typography>
-                        {mapped.length > 0 && (
-                          <Box
-                            component="pre"
-                            sx={{
-                              mt: 1,
-                              mb: 0,
-                              p: 1,
-                              bgcolor: "action.hover",
-                              fontSize: 11,
-                              maxHeight: 100,
-                              overflow: "auto",
-                            }}
-                          >
-                            {mapped
-                              .map(
-                                (m: any) =>
-                                  `${m.code}=${m.value}${m.unit ? " " + m.unit : ""} → ${m.testName || "?"}`
-                              )
-                              .join("\n")}
-                          </Box>
-                        )}
-                        <Stack
-                          direction={{ xs: "column", sm: "row" }}
-                          spacing={1}
-                          sx={{ mt: 1.5 }}
-                          alignItems={{ sm: "center" }}
-                        >
-                          <TextField
-                            select
-                            size="small"
-                            label="Apply to report"
-                            value={applyReportId[row.id] || ""}
-                            onChange={(e) =>
-                              setApplyReportId((prev) => ({
-                                ...prev,
-                                [row.id]: e.target.value,
-                              }))
-                            }
-                            sx={{ minWidth: 260 }}
-                          >
-                            <MenuItem value="">
-                              {row.sample_id && /^\d+$/.test(row.sample_id)
-                                ? `Use sample id #${row.sample_id}`
-                                : "Select report"}
-                            </MenuItem>
-                            {pending.map((r) => (
-                              <MenuItem key={r.id} value={String(r.id)}>
-                                #{reportDisplayNumber(r)} · {r.patient_name} · {r.date}
-                              </MenuItem>
-                            ))}
-                          </TextField>
-                          <Button
-                            variant="contained"
-                            size="small"
-                            disabled={busy}
-                            onClick={() => createCbcFromInbox(row.id, row.patient_name)}
-                          >
-                            Create CBC report
-                          </Button>
-                          <Button
-                            variant="outlined"
-                            size="small"
-                            disabled={busy}
-                            onClick={() => applyInbox(row.id)}
-                          >
-                            Apply to existing
-                          </Button>
-                          <Button size="small" disabled={busy} onClick={() => ignoreInbox(row.id)}>
-                            Ignore
-                          </Button>
-                        </Stack>
-                      </Box>
-                    );
-                  })}
-                </Stack>
-              )}
-            </Box>
           </Stack>
         )}
 
@@ -852,5 +798,58 @@ export default function AnalyzersPage({
         )}
       </Box>
     </Box>
+  );
+}
+
+function AnalyzerLinkCard({
+  title,
+  connected,
+  busy,
+  detail,
+  onReconnect,
+}: {
+  title: string;
+  connected: boolean;
+  busy: boolean;
+  detail: string;
+  onReconnect: () => void;
+}) {
+  return (
+    <Paper
+      variant="outlined"
+      sx={{
+        flex: 1,
+        p: 2.5,
+        borderRadius: 2,
+        borderColor: connected ? "success.main" : "error.light",
+      }}
+    >
+      <Stack direction="row" spacing={1.5} alignItems="flex-start" justifyContent="space-between">
+        <Box>
+          <Typography variant="h6" fontWeight={700}>
+            {title}
+          </Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+            {detail}
+          </Typography>
+        </Box>
+        <Chip
+          size="small"
+          color={connected ? "success" : "error"}
+          label={connected ? "Connected" : "Not connected"}
+        />
+      </Stack>
+      {!connected && (
+        <Button
+          variant="contained"
+          sx={{ mt: 2 }}
+          disabled={busy}
+          onClick={onReconnect}
+          startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <PlayArrowOutlined />}
+        >
+          {busy ? "Clearing…" : "Reconnect"}
+        </Button>
+      )}
+    </Paper>
   );
 }

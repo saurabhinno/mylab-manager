@@ -63,6 +63,9 @@ function createAnalyzerService({ log = console.log, getMainWindow } = {}) {
   let openPath = null;
   let usbOpening = false;
   let usbReopenTimer = null;
+  let suppressUsbReopen = false;
+  /** Last non-idle byte from the Clinitek. Heartbeats arrive about every 15s. */
+  let lastUrineRxAt = 0;
   let rawBuffer = "";
   let lineCarry = "";
   let baudFlipLocked = false;
@@ -154,10 +157,19 @@ function createAnalyzerService({ log = console.log, getMainWindow } = {}) {
       openPath = null;
       lineCarry = "";
       await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 3000);
         try {
-          if (port.isOpen) port.close(() => resolve());
-          else resolve();
+          if (port.isOpen) {
+            port.close(() => {
+              clearTimeout(timer);
+              resolve();
+            });
+          } else {
+            clearTimeout(timer);
+            resolve();
+          }
         } catch {
+          clearTimeout(timer);
           resolve();
         }
       });
@@ -227,7 +239,31 @@ function createAnalyzerService({ log = console.log, getMainWindow } = {}) {
         autoOpen: false,
       });
 
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          port.close(() => {});
+        } catch {
+          /* driver still releasing the handle */
+        }
+        reject(new Error(`Opening ${path}: timed out`));
+      }, 8000);
+
       port.open((err) => {
+        if (settled) {
+          if (!err) {
+            try {
+              port.close(() => {});
+            } catch {
+              /* ignore a late open */
+            }
+          }
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
         if (err) {
           reject(err);
           return;
@@ -248,6 +284,7 @@ function createAnalyzerService({ log = console.log, getMainWindow } = {}) {
         port.on("data", (buf) => {
           try {
           if (!isIdleNoise(buf)) {
+            lastUrineRxAt = Date.now();
             const preview = buf
               .toString("latin1")
               .replace(/[^\x20-\x7e]/g, ".")
@@ -670,9 +707,13 @@ function createAnalyzerService({ log = console.log, getMainWindow } = {}) {
   }
 
   function getStatus() {
+    const portOpen = !!openPort && openPort.isOpen;
+    const rxAge = lastUrineRxAt ? Date.now() - lastUrineRxAt : null;
     return {
       openPath,
-      listening: !!openPort && openPort.isOpen,
+      listening: portOpen,
+      receiving: portOpen && rxAge != null && rxAge < 30000,
+      lastRxAt: lastUrineRxAt || null,
       defaultBaud: DEFAULT_BAUD,
       rawPreview: rawBuffer.slice(-8000),
       available: !!SerialPort,
@@ -696,8 +737,32 @@ function createAnalyzerService({ log = console.log, getMainWindow } = {}) {
     lineCarry = "";
   }
 
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function waitForUrineRx(ms) {
+    if (lastUrineRxAt > 0) return Promise.resolve(true);
+    const started = Date.now();
+    return new Promise((resolve) => {
+      const tick = () => {
+        if (lastUrineRxAt > 0) resolve(true);
+        else if (Date.now() - started >= ms) resolve(false);
+        else setTimeout(tick, 250);
+      };
+      tick();
+    });
+  }
+
+  function cancelUsbReopen() {
+    if (usbReopenTimer) {
+      clearTimeout(usbReopenTimer);
+      usbReopenTimer = null;
+    }
+  }
+
   function scheduleUsbReopen() {
-    if (usbOpening || usbReopenTimer) return;
+    if (suppressUsbReopen || usbOpening || usbReopenTimer) return;
     usbReopenTimer = setTimeout(() => {
       usbReopenTimer = null;
       if (usbOpening || (openPort && openPort.isOpen)) return;
@@ -705,41 +770,87 @@ function createAnalyzerService({ log = console.log, getMainWindow } = {}) {
     }, 1500);
   }
 
+  let usbJob = null;
+
   /** Open the first FTDI USB serial port (Clinitek Status+ cable) at 57600 8N1. */
-  async function startUsb() {
+  async function startUsb(options = {}) {
     if (!SerialPort) return { ok: false, error: loadError || "No serial driver" };
-    if (openPort && openPort.isOpen) {
-      return { ok: true, path: openPath, already: true };
+    if (usbJob) {
+      try {
+        await usbJob;
+      } catch {
+        /* the in-flight open reports its own result */
+      }
     }
-    const ports = await listPorts();
-    const ftdi = ports.find((p) => {
-      const id = `${p.vendorId || ""} ${p.manufacturer || ""} ${p.pnpId || ""}`;
-      return /0403|ftdi/i.test(id);
+    let release = () => {};
+    const gate = new Promise((resolve) => {
+      release = resolve;
     });
-    if (!ftdi) {
-      log("Clinitek USB serial port not found");
-      scheduleUsbReopen();
-      return { ok: false, error: "No FTDI serial port" };
-    }
-    let openErr = null;
-    usbOpening = true;
+    usbJob = gate;
     try {
-      baudFlipLocked = false;
-      const opened = await openAndListen(ftdi.path, {
-        baudRate: CLINITEK_FALLBACK_BAUD,
-        dataBits: 8,
-        stopBits: 1,
-        parity: "none",
-      });
-      log(`Clinitek USB listening on ${ftdi.path} @ ${CLINITEK_FALLBACK_BAUD}`);
-      return opened;
-    } catch (err) {
-      openErr = err;
-      log("Clinitek USB open failed", err);
-      return { ok: false, error: err && err.message ? err.message : String(err) };
+      return await openClinitek(options);
     } finally {
-      usbOpening = false;
-      if (openErr) scheduleUsbReopen();
+      release();
+      if (usbJob === gate) usbJob = null;
+    }
+  }
+
+  async function openClinitek(options = {}) {
+    const force = !!options.force;
+    cancelUsbReopen();
+    suppressUsbReopen = true;
+    try {
+      if (force) {
+        if (openPort) await closeActive();
+        lastUrineRxAt = 0;
+      } else if (openPort && openPort.isOpen) {
+        return { ok: true, path: openPath, already: true };
+      }
+
+      const deadline = Date.now() + (force ? 90000 : 0);
+      let attempt = 0;
+      while (true) {
+        attempt += 1;
+        const ports = await listPorts();
+        const ftdi = ports.find((p) => {
+          const id = `${p.vendorId || ""} ${p.manufacturer || ""} ${p.pnpId || ""}`;
+          return /0403|ftdi/i.test(id);
+        });
+        if (!ftdi) {
+          log("Clinitek USB serial port not found");
+          return { ok: false, error: "No FTDI serial port" };
+        }
+        usbOpening = true;
+        try {
+          baudFlipLocked = false;
+          lastUrineRxAt = 0;
+          const opened = await openAndListen(ftdi.path, {
+            baudRate: CLINITEK_FALLBACK_BAUD,
+            dataBits: 8,
+            stopBits: 1,
+            parity: "none",
+          });
+          log(`Clinitek USB listening on ${ftdi.path} @ ${CLINITEK_FALLBACK_BAUD}`);
+          if (!force) return opened;
+          const receiving = await waitForUrineRx(22000);
+          return { ...opened, receiving };
+        } catch (err) {
+          const msg = err && err.message ? err.message : String(err);
+          const retryable = force && /access denied|timed out/i.test(msg) && Date.now() < deadline;
+          if (retryable) {
+            log(`COM port locked, clearing and retrying (${attempt})`);
+            await sleep(1200);
+          } else {
+            log("Clinitek USB open failed", err);
+            return { ok: false, error: msg };
+          }
+        } finally {
+          usbOpening = false;
+        }
+      }
+    } finally {
+      suppressUsbReopen = false;
+      if (!(openPort && openPort.isOpen)) scheduleUsbReopen();
     }
   }
 

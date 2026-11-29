@@ -531,6 +531,13 @@ function initAnalyzers() {
     await analyzers.closeActive();
     return { ok: true };
   });
+  ipcMain.handle("analyzers:startUsb", async (_e, options) => {
+    try {
+      return await analyzers.startUsb(options || {});
+    } catch (err) {
+      return { ok: false, error: err && err.message ? err.message : String(err) };
+    }
+  });
   ipcMain.handle("analyzers:startLan", async (_e, port) => {
     try {
       return await analyzers.startLan(port);
