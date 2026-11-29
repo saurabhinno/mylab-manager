@@ -649,7 +649,7 @@ export default function AnalyzersPage({
                       Connect to machine
                     </Button>
                   )}
-                  <Button size="small" disabled={busy} onClick={refreshLanStatus}>
+                  <Button size="small" disabled={busy} onClick={() => void refreshLanStatus()}>
                     Refresh status
                   </Button>
                 </Stack>
