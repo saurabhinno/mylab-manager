@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   Alert,
+  Autocomplete,
   Avatar,
   Box,
   Button,
@@ -82,6 +83,20 @@ type RecentPatient = {
   referred_by: string | null;
 };
 
+function uniquePatients(reports: RecentPatient[]): RecentPatient[] {
+  const seen = new Set<string>();
+  const patients: RecentPatient[] = [];
+  for (const report of reports) {
+    const name = (report.patient_name || "").trim();
+    if (!name) continue;
+    const key = `${name.toLowerCase()}|${(report.patient_phone || "").trim()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    patients.push({ ...report, patient_name: name });
+  }
+  return patients;
+}
+
 function groupItemsIntoPages(items: ReportItem[]): { title: string; items: ReportItem[] }[] {
   const pages: { title: string; items: ReportItem[] }[] = [];
   const seenPanels = new Set<string>();
@@ -137,25 +152,16 @@ export default function ReportCreateWizard({
     const reports = await reportsRes.json();
     setAllTests(Array.isArray(tests) ? tests : []);
     if (Array.isArray(reports)) {
-      const recent: RecentPatient[] = [];
-      for (const r of reports.slice(0, 20)) {
-        if (
-          recent.length < 5 &&
-          !recent.find(
-            (p) =>
-              p.patient_name === r.patient_name && p.patient_phone === r.patient_phone
-          )
-        ) {
-          recent.push({
-            patient_name: r.patient_name,
-            patient_age: r.patient_age,
-            patient_gender: r.patient_gender,
-            patient_phone: r.patient_phone,
-            referred_by: r.referred_by,
-          });
-        }
-      }
-      setRecentPatients(recent);
+      const patients = uniquePatients(
+        reports.map((r: RecentPatient) => ({
+          patient_name: r.patient_name,
+          patient_age: r.patient_age,
+          patient_gender: r.patient_gender,
+          patient_phone: r.patient_phone,
+          referred_by: r.referred_by,
+        }))
+      );
+      setRecentPatients(patients);
     }
     setLoading(false);
   }, []);
@@ -463,7 +469,7 @@ export default function ReportCreateWizard({
 
         {step === 1 && (
           <Box sx={{ bgcolor: "#fff", border: "1px solid", borderColor: "divider", borderRadius: 2, p: 3 }}>
-            {recentPatients.length > 0 && !patientName && (
+            {recentPatients.length > 0 && !patientName.trim() && (
               <Box sx={{ mb: 3 }}>
                 <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
                   <HistoryOutlined sx={{ fontSize: 16, color: "text.secondary" }} />
@@ -475,7 +481,7 @@ export default function ReportCreateWizard({
                   </Typography>
                 </Stack>
                 <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1 }}>
-                  {recentPatients.map((p, i) => (
+                  {recentPatients.slice(0, 5).map((p, i) => (
                     <Chip
                       key={i}
                       label={`${p.patient_name}${p.patient_phone ? ` · ${p.patient_phone}` : ""}`}
@@ -497,13 +503,61 @@ export default function ReportCreateWizard({
             </Typography>
             <Grid container spacing={2}>
               <Grid item xs={12}>
-                <TextField
-                  label="Patient name"
-                  value={patientName}
-                  onChange={(e) => setPatientName(e.target.value)}
-                  fullWidth
-                  required
-                  autoFocus
+                <Autocomplete
+                  freeSolo
+                  options={recentPatients}
+                  inputValue={patientName}
+                  onInputChange={(_, value, reason) => {
+                    if (reason === "input" || reason === "clear") setPatientName(value);
+                  }}
+                  onChange={(_, value) => {
+                    if (value && typeof value !== "string") applyRecent(value);
+                  }}
+                  getOptionLabel={(option) =>
+                    typeof option === "string" ? option : option.patient_name
+                  }
+                  isOptionEqualToValue={(option, value) =>
+                    option.patient_name === value.patient_name &&
+                    (option.patient_phone || "") === (value.patient_phone || "")
+                  }
+                  filterOptions={(options, state) => {
+                    const query = state.inputValue.trim().toLowerCase();
+                    if (!query) return options.slice(0, 8);
+                    return options
+                      .filter(
+                        (patient) =>
+                          patient.patient_name.toLowerCase().includes(query) ||
+                          (patient.patient_phone || "").includes(state.inputValue.trim())
+                      )
+                      .slice(0, 20);
+                  }}
+                  renderOption={(props, patient) => (
+                    <li {...props} key={`${patient.patient_name}|${patient.patient_phone || ""}`}>
+                      <Box>
+                        <Typography variant="body2" fontWeight={600}>
+                          {patient.patient_name}
+                        </Typography>
+                        <Typography variant="caption" color="text.secondary">
+                          {[
+                            patient.patient_age ? `${patient.patient_age} yrs` : "",
+                            patient.patient_gender || "",
+                            patient.patient_phone || "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ") || "Past visit"}
+                        </Typography>
+                      </Box>
+                    </li>
+                  )}
+                  renderInput={(params) => (
+                    <TextField
+                      {...params}
+                      label="Patient name"
+                      required
+                      autoFocus
+                      placeholder="Type to find any past patient"
+                    />
+                  )}
                 />
               </Grid>
               <Grid item xs={4}>
