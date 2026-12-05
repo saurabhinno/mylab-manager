@@ -342,6 +342,44 @@ router.delete("/:id/items/:itemId", async (req: Request, res: Response) => {
   }
 });
 
+// Drop every blank parameter the result form still has empty.
+router.post("/:id/blank-items", async (req: Request, res: Response) => {
+  try {
+    const actor = await requireUser(req);
+    if (!actor) return res.status(401).json({ error: "Not authenticated" });
+
+    const report = await Report.findByPk(req.params.id);
+    if (!report) return res.status(404).json({ error: "Report not found." });
+
+    const itemIds: number[] = Array.isArray(req.body?.itemIds)
+      ? req.body.itemIds.map((id: unknown) => Number(id)).filter((id: number) => Number.isFinite(id))
+      : [];
+    if (!itemIds.length) {
+      return res.status(400).json({ error: "No blank fields to remove." });
+    }
+
+    const items = await ReportItem.findAll({ where: { report_id: report.id } });
+    const requested = new Set(itemIds);
+    const removing = items.filter((item) => requested.has(item.id));
+    if (!removing.length) {
+      return res.status(400).json({ error: "No blank fields to remove." });
+    }
+    if (removing.length >= items.length) {
+      return res.status(400).json({
+        error: "Enter at least one result before removing blank fields.",
+      });
+    }
+
+    await ReportItem.destroy({
+      where: { report_id: report.id, id: removing.map((item) => item.id) },
+    });
+    return res.json({ success: true, removed: removing.length });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ error: "Internal server error" });
+  }
+});
+
 // Reorder parameters on a report. orderedIds is the full item list, top to bottom.
 router.put("/:id/item-order", async (req: Request, res: Response) => {
   try {

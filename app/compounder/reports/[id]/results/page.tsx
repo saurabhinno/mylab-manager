@@ -11,10 +11,12 @@ import {
 import {
   SaveOutlined, ArrowBackOutlined, CheckCircleOutlined,
   PaymentOutlined, DeleteOutlined, CloseOutlined, DragIndicatorOutlined,
+  DeleteSweepOutlined,
 } from "@mui/icons-material";
 import Sidebar from "@/components/Sidebar";
 import { useDragReorder } from "@/components/useDragReorder";
 import { useReportItemOrder } from "@/components/useReportItemOrder";
+import { blankReportItemIds } from "@/lib/blankReportItems";
 import { apiRequest } from "@/lib/api";
 import { applyGroupReorder } from "@/lib/reorder";
 import { useUser } from "@/lib/useUser";
@@ -397,6 +399,64 @@ export default function EnterResultsPage() {
     [report]
   );
 
+  async function removeBlankFields() {
+    if (!report) return;
+    const ids = blankReportItemIds(report.reportItems, results);
+    if (!ids.length) {
+      setAlert({ type: "error", msg: "Every field on this report has a result." });
+      setTimeout(() => setAlert(null), 3000);
+      return;
+    }
+    if (ids.length >= report.reportItems.length) {
+      setAlert({
+        type: "error",
+        msg: "Enter at least one result before removing blank fields.",
+      });
+      setTimeout(() => setAlert(null), 4000);
+      return;
+    }
+    const label = ids.length === 1 ? "1 blank field" : `${ids.length} blank fields`;
+    if (!confirm(`Remove ${label} from this report? Fields with a result stay.`)) return;
+
+    setSaving(true);
+    const drop = new Set(ids);
+    const kept = Object.entries(results)
+      .filter(([itemId]) => !drop.has(Number(itemId)))
+      .map(([itemId, value]) => ({ itemId: Number(itemId), result_value: value }));
+    const saved = await apiRequest(`/api/reports/${report.id}/results`, {
+      method: "PUT",
+      body: JSON.stringify({ results: kept }),
+    });
+    if (!saved.ok) {
+      setSaving(false);
+      setAlert({ type: "error", msg: "Failed to save results before removing blank fields." });
+      setTimeout(() => setAlert(null), 4000);
+      return;
+    }
+    const res = await apiRequest(`/api/reports/${report.id}/blank-items`, {
+      method: "POST",
+      body: JSON.stringify({ itemIds: ids }),
+    });
+    setSaving(false);
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      setAlert({ type: "error", msg: d.error || "Failed to remove blank fields" });
+      setTimeout(() => setAlert(null), 4000);
+      return;
+    }
+    setReport({
+      ...report,
+      reportItems: report.reportItems.filter((item) => !drop.has(item.id)),
+    });
+    setResults((prev) => {
+      const next = { ...prev };
+      for (const id of ids) delete next[id];
+      return next;
+    });
+    setAlert({ type: "success", msg: `Removed ${label}.` });
+    setTimeout(() => setAlert(null), 3000);
+  }
+
   async function handleSave(finalize: boolean) {
     if (!report) return;
     setSaving(true);
@@ -502,7 +562,16 @@ export default function EnterResultsPage() {
                 </Button>
               )}
             </Box>
-            <Box sx={{ display: "flex", gap: 2 }}>
+            <Box sx={{ display: "flex", gap: 2, flexWrap: "wrap" }}>
+              <Button
+                variant="outlined"
+                color="warning"
+                onClick={() => void removeBlankFields()}
+                disabled={saving}
+                startIcon={<DeleteSweepOutlined />}
+              >
+                Remove blank fields
+              </Button>
               <Button
                 variant="outlined"
                 onClick={() => handleSave(false)}

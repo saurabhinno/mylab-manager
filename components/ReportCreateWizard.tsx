@@ -27,13 +27,16 @@ import {
   ArrowForwardOutlined,
   CheckCircleOutlined,
   HistoryOutlined,
+  DeleteSweepOutlined,
   SaveOutlined,
   ScienceOutlined,
   SearchOutlined,
 } from "@mui/icons-material";
+import ReferredByField from "@/components/ReferredByField";
 import Sidebar from "@/components/Sidebar";
 import SortableParameterTable from "@/components/SortableParameterTable";
 import { useReportItemOrder } from "@/components/useReportItemOrder";
+import { blankReportItemIds } from "@/lib/blankReportItems";
 import { apiRequest } from "@/lib/api";
 import { applyGroupReorder } from "@/lib/reorder";
 import { reportDisplayNumber } from "@/lib/reportNumber";
@@ -357,6 +360,69 @@ export default function ReportCreateWizard({
     }
   }
 
+  async function removeBlankFields() {
+    if (!report) return;
+    const items = report.reportItems || [];
+    const ids = blankReportItemIds(items, results);
+    if (!ids.length) {
+      setAlert({ type: "error", msg: "Every field on this report has a result." });
+      return;
+    }
+    if (ids.length >= items.length) {
+      setAlert({
+        type: "error",
+        msg: "Enter at least one result before removing blank fields.",
+      });
+      return;
+    }
+    const label = ids.length === 1 ? "1 blank field" : `${ids.length} blank fields`;
+    if (!confirm(`Remove ${label} from this report? Fields with a result stay.`)) return;
+
+    setSaving(true);
+    setAlert(null);
+    try {
+      const drop = new Set(ids);
+      const kept = Object.entries(results)
+        .filter(([itemId]) => !drop.has(Number(itemId)))
+        .map(([itemId, value]) => ({ itemId: Number(itemId), result_value: value }));
+      const saved = await apiRequest(`/api/reports/${report.id}/results`, {
+        method: "PUT",
+        body: JSON.stringify({ results: kept }),
+      });
+      if (!saved.ok) {
+        setAlert({ type: "error", msg: "Failed to save results before removing blank fields." });
+        setSaving(false);
+        return;
+      }
+      const res = await apiRequest(`/api/reports/${report.id}/blank-items`, {
+        method: "POST",
+        body: JSON.stringify({ itemIds: ids }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        setAlert({ type: "error", msg: d.error || "Failed to remove blank fields" });
+        setSaving(false);
+        return;
+      }
+      const nextItems = items.filter((item) => !drop.has(item.id));
+      setReport({ ...report, reportItems: nextItems });
+      setResults((prev) => {
+        const next = { ...prev };
+        for (const id of ids) delete next[id];
+        return next;
+      });
+      const pages = groupItemsIntoPages(nextItems);
+      if (resultPageIdx >= pages.length) {
+        setResultPageIdx(Math.max(0, pages.length - 1));
+      }
+      setAlert({ type: "success", msg: `Removed ${label}.` });
+    } catch (e: any) {
+      setAlert({ type: "error", msg: e?.message || "Remove failed" });
+    } finally {
+      setSaving(false);
+    }
+  }
+
   if (loading) {
     return (
       <Box sx={{ display: "flex", minHeight: "100vh" }}>
@@ -485,12 +551,7 @@ export default function ReportCreateWizard({
                 />
               </Grid>
               <Grid item xs={12} sm={6}>
-                <TextField
-                  label="Referred by"
-                  value={referredBy}
-                  onChange={(e) => setReferredBy(e.target.value)}
-                  fullWidth
-                />
+                <ReferredByField value={referredBy} onChange={setReferredBy} />
               </Grid>
 
               <Grid item xs={12}>
@@ -609,6 +670,16 @@ export default function ReportCreateWizard({
                   One page per test/panel · Drag parameters to reorder · Remove any parameter · Save draft anytime
                 </Typography>
               </Box>
+              <Button
+                size="small"
+                variant="outlined"
+                color="warning"
+                disabled={saving}
+                startIcon={<DeleteSweepOutlined />}
+                onClick={() => void removeBlankFields()}
+              >
+                Remove blank fields
+              </Button>
             </Stack>
 
             {resultPages.length > 1 && (
